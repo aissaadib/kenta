@@ -1,7 +1,7 @@
 # Releasing Kenta
 
 This document describes how to cut a Kenta release. It is written for the
-project maintainer. v0.1.0 was the first public release; v0.2.0 is the current
+project maintainer. v0.1.0 was the first public release; v0.2.1 is the current
 one.
 
 ## Overview
@@ -31,8 +31,8 @@ Steps 1 and 2 are automated. Steps 3 and 4 require manual review.
 1. Create and push an annotated tag:
 
    ```powershell
-   git tag -a v0.1.1 -m "Kenta v0.1.1"
-   git push origin v0.1.1
+   git tag -a v0.2.1 -m "Kenta v0.2.1"
+   git push origin v0.2.1
    ```
 
 2. GitHub Actions runs the `release.yml` workflow:

@@ -20,8 +20,8 @@ clip in a local library.
 
 ## Key capabilities
 
-- **Capture:** Windows Graphics Capture with a GDI fallback, constant frame
-  rate, monitor selection, resolution, bitrate, and encoder choice.
+- **Capture:** Windows Graphics Capture with a GDI fallback, monitor selection,
+  resolution and frame-rate targets, bitrate, and encoder choice.
 - **Encoding:** NVIDIA NVENC when available, CPU x264 fallback when not. The
   bundled FFmpeg includes both.
 - **Audio:** microphone and desktop loopback capture, with explicit warnings
@@ -46,7 +46,7 @@ clip in a local library.
 
 ## Install
 
-1. Download `Kenta_0.2.0_x64-setup.exe` from
+1. Download `Kenta_0.2.1_x64-setup.exe` from
    [Releases](https://github.com/aissaadib/kenta/releases).
 2. Run it. The installer is per-user and does not need administrator rights.
 3. Launch **Kenta** from the Start Menu.

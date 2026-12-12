@@ -6,6 +6,8 @@ All notable changes to Kenta are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-12
+
 ### Added
 
 - Appearance Studio: one global wallpaper behind every tab, panel, menu and
