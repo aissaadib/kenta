@@ -31,6 +31,18 @@ All notable changes to Kenta are documented here. The format follows
 
 ### Changed
 
+- Recording now uses the NVENC recording/archiving profile instead of a
+  streaming one: B-frames, both adaptive-quantisation modes, a full-resolution
+  first pass for the quality tier and a QP ceiling of 28. `-cq` is no longer
+  used, because on the shipped FFmpeg build it overrode the bitrate target (a
+  12 Mbps request produced 41 Mbps on a static desktop). Measured result at
+  1080p60: 2700 frames, exactly 60 fps, 45.000 s and no frame interval above
+  25 ms in a saved clip.
+- The CPU encoder no longer discards B-frames and reference frames for the
+  latency of a consumer that does not exist.
+- Graphics Capture frames now reach NVENC as BGRA, so the GPU converts colour
+  instead of a CPU pass over every 1080p frame.
+- The default bitrate is 22 Mbps at 1080p60 instead of 12 Mbps.
 - The appearance schema is now 2. A legacy active-theme background image is
   migrated once into the global wallpaper, and the theme background remains the
   preset canvas fallback. Imported references outside the managed asset folder

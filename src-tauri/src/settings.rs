@@ -112,7 +112,9 @@ impl Default for Settings {
       resolution_width: 1920,
       resolution_height: 1080,
       frame_rate: 60,
-      bitrate_kbps: 12000,
+      // 1080p60 gameplay needs about 22 Mbps to keep motion clean; 12 Mbps
+      // smeared fast movement into mush.
+      bitrate_kbps: 22_000,
       encoder: "libx264".to_string(),
       quality_preset: "quality".to_string(),
       mic_enabled: false,

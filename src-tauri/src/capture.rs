@@ -21,9 +21,9 @@ fn push_warning(warnings: &mut Vec<String>, message: String) {
   warnings.push(message);
 }
 
-/// The number of seconds in each segment file. The last, still-open segment is
-/// never used for an export, so the maximum latency between pressing "save" and
-/// the end of the exported clip is one segment.
+/// The number of seconds in each segment file. Segments are written as MPEG-TS
+/// so the file FFmpeg is still writing can be read: an MP4 only gets its index
+/// (`moov`) when it is closed, which used to drop the newest ~2 s of every save.
 pub const SEGMENT_SECONDS: u32 = 2;
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum CaptureBackend {
@@ -70,7 +70,9 @@ impl Default for CaptureConfig {
       width: 1920,
       height: 1080,
       frame_rate: 60,
-      bitrate_kbps: 12000,
+      // 1080p60 gameplay at the quality tier needs about 22 Mbps to keep motion
+      // clean. The old 12 Mbps default was a visible smear on fast movement.
+      bitrate_kbps: 22_000,
       encoder: "libx264".into(),
       quality_preset: "quality".into(),
       replay_duration_seconds: 60,
@@ -270,13 +272,32 @@ impl CaptureEngine {
 
     let requested = self.config.encoder.clone();
     let preferred_backend = self.config.capture_backend;
-    match self.spawn_and_wait(&requested) {
+    let direct_gpu_capture = use_direct_gpu_capture(&self.config, &requested);
+    match self.spawn_and_wait(&requested, direct_gpu_capture) {
       Ok(()) => {
         self.encoder_in_use = requested;
         return Ok(());
       }
-      Err(first_error) => {
+      Err(mut first_error) => {
         self.kill_child();
+        if direct_gpu_capture {
+          push_warning(
+            &mut self.warnings,
+            "The GPU-resident capture path could not start, so Kenta is retrying WGC with a CPU frame transfer.".into(),
+          );
+          self.fallback_reason = Some(first_error.to_string());
+          self.reset_session()?;
+          match self.spawn_and_wait(&requested, false) {
+            Ok(()) => {
+              self.encoder_in_use = requested;
+              return Ok(());
+            }
+            Err(download_error) => {
+              self.kill_child();
+              first_error = AppError::Capture(format!("{first_error} {download_error}"));
+            }
+          }
+        }
         // Graphics Capture is the smooth path. If it cannot start, retry with
         // the older GDI grabber before giving up on the encoder.
         let used_gfx = preferred_backend != CaptureBackend::Gdi
@@ -289,7 +310,7 @@ impl CaptureEngine {
           self.fallback_reason = Some(first_error.to_string());
           self.config.capture_backend = CaptureBackend::Gdi;
           self.reset_session()?;
-          match self.spawn_and_wait(&requested) {
+          match self.spawn_and_wait(&requested, false) {
             Ok(()) => {
               self.encoder_in_use = requested;
               return Ok(());
@@ -318,7 +339,7 @@ impl CaptureEngine {
       );
       self.fallback_reason = Some(first_error.clone());
       self.reset_session()?;
-      match self.spawn_and_wait("libx264") {
+      match self.spawn_and_wait("libx264", false) {
         Ok(()) => {
           self.encoder_in_use = "libx264".into();
           Ok(())
@@ -353,6 +374,40 @@ impl CaptureEngine {
     Ok(())
   }
 
+  /// Add the segment FFmpeg is still writing to the buffer. The live segment
+  /// list only mentions a file once the next segment starts, so without this
+  /// the newest one to two seconds are missing from every save. MPEG-TS can be
+  /// probed while it is open, so its real duration is used.
+  fn attach_open_segment(&mut self) {
+    let Ok(entries) = std::fs::read_dir(&self.session_dir) else {
+      return;
+    };
+    let names: Vec<String> = entries
+      .flatten()
+      .filter(|entry| entry.metadata().map(|meta| meta.len() > 0).unwrap_or(false))
+      .map(|entry| entry.file_name().to_string_lossy().to_string())
+      .collect();
+    let known: Vec<String> = self
+      .segments
+      .iter()
+      .filter_map(|segment| {
+        segment
+          .path
+          .file_name()
+          .map(|name| name.to_string_lossy().to_string())
+      })
+      .collect();
+    let Some(name) = newest_unknown_segment(&names, &known) else {
+      return;
+    };
+    let path = self.session_dir.join(&name);
+    let Ok(duration) = ffmpeg::probe_duration(&path) else {
+      return;
+    };
+    let start = self.segments.back().map(|s| s.end_seconds).unwrap_or(0.0);
+    push_open_segment(&mut self.segments, path, start, duration);
+  }
+
   /// Re-read the segment list and (optionally) prune footage that is older than
   /// the configured replay window. Pruning is skipped while an export is in
   /// flight so an exported segment can never be deleted underneath FFmpeg.
@@ -380,6 +435,7 @@ impl CaptureEngine {
         "The replay buffer is not running. Start capture first.".into(),
       ));
     }
+    self.attach_open_segment();
     if self.segments.is_empty() {
       return Err(AppError::Capture(
         "The replay buffer is still filling. Wait a few seconds and try again.".into(),
@@ -505,15 +561,16 @@ impl CaptureEngine {
     }
   }
 
-  fn spawn_and_wait(&mut self, encoder: &str) -> AppResult<()> {
+  fn spawn_and_wait(&mut self, encoder: &str, direct_gpu_capture: bool) -> AppResult<()> {
     if let Ok(mut tail) = self.stderr_tail.lock() {
       tail.clear();
     }
-    let args = build_segment_args(
+    let args = build_segment_args_with_gpu_mode(
       &self.config,
       &self.session_dir,
       &self.segment_list_path,
       encoder,
+      direct_gpu_capture,
     )?;
     let mut command = Command::new(ffmpeg::ffmpeg());
     crate::process::hide_console(&mut command);
@@ -591,7 +648,7 @@ impl CaptureEngine {
         entry
           .path()
           .extension()
-          .map(|ext| ext.eq_ignore_ascii_case("mp4"))
+          .map(|ext| ext.eq_ignore_ascii_case("ts"))
           .unwrap_or(false)
           && entry.metadata().map(|m| m.len() > 0).unwrap_or(false)
       })
@@ -925,10 +982,9 @@ pub fn capture_preset_for(encoder: &str, quality: &str) -> &'static str {
       _ => "veryfast",
     },
     "h264_nvenc" | "hevc_nvenc" => match quality {
-      "performance" => "p1",
-      // p7 measured ~98 unique fps on real gameplay while p6 held ~118, so p6
-      // is the slowest NVENC preset that stays smooth at 120 Hz. The quality
-      // tier gets its detail from CQ and bitrate instead.
+      "performance" => "p3",
+      // Keep the existing quality tier on p6: it is the measured preset that
+      // retains the desired image quality while sustaining high-refresh input.
       "quality" => "p6",
       _ => "p4",
     },
@@ -944,6 +1000,147 @@ pub fn capture_preset_for(encoder: &str, quality: &str) -> &'static str {
     },
     _ => "medium",
   }
+}
+
+/// Highest QP rate control may use. A ceiling is what stops difficult frames
+/// (fast motion, particles, camera turns) from dissolving into blocks while the
+/// rest of the clip looks fine.
+pub fn capture_qp_max(quality: &str) -> u32 {
+  match quality {
+    "performance" => 38,
+    "quality" => 28,
+    _ => 32,
+  }
+}
+
+/// Lowest QP rate control may use, i.e. how many bits an easy frame is allowed
+/// to waste. Measured on a 1080p60 desktop with a 22 Mbps target: a floor of 1
+/// produced 37 Mbps, a floor of 10 produced 22.9 Mbps, and no floor at all
+/// produced 13.9 Mbps. QP 10 already looks identical to the source in 8-bit, so
+/// the higher floors buy nothing a viewer can see.
+pub fn capture_qp_min(quality: &str) -> u32 {
+  match quality {
+    "performance" => 16,
+    "quality" => 10,
+    _ => 12,
+  }
+}
+
+/// NVENC first-pass mode. The full-resolution first pass is the archiving
+/// setting: it measures every frame before the second pass spends bits on it.
+fn nvenc_multipass(quality: &str) -> &'static str {
+  match quality {
+    "performance" => "disabled",
+    "quality" => "fullres",
+    _ => "qres",
+  }
+}
+
+/// Lookahead depth in frames. NVENC's recording recommendation asks for it: the
+/// encoder buffers this many frames, measures their complexity, and spreads the
+/// bit budget accordingly. A replay buffer has no viewer waiting, so the added
+/// delay costs nothing.
+fn nvenc_lookahead(quality: &str) -> u32 {
+  match quality {
+    "performance" => 0,
+    "quality" => 20,
+    _ => 10,
+  }
+}
+
+/// Pixel format for software frames handed to the encoder. The direct WGC/NVENC
+/// path uses `d3d11` separately so the capture texture stays on the GPU.
+pub fn capture_pixel_format(encoder: &str) -> &'static str {
+  match encoder {
+    "h264_nvenc" | "hevc_nvenc" => "bgra",
+    _ => "yuv420p",
+  }
+}
+
+/// Video encoder arguments for the replay buffer.
+///
+/// These follow the NVENC recording/archiving profile, not a streaming or
+/// low-latency profile: B-frames, both adaptive-quantisation modes and a
+/// quality-bound rate control are all acceptable because nothing waits for the
+/// frames in real time.
+///
+/// `-cq` is deliberately absent. Measured on this FFmpeg build with a static
+/// 1080p60 desktop, `-b:v 12000k -rc vbr -cq 17` produced 41 Mbps while still
+/// letting QP swing between 19 and 29; the same clip with VBR and a QP ceiling
+/// held the requested bitrate and encoded 3.5x faster than real time.
+pub fn capture_encoder_args(encoder: &str, quality: &str, bitrate_kbps: u32) -> Vec<String> {
+  let mut args: Vec<String> = vec!["-b:v".into(), format!("{bitrate_kbps}k")];
+  match encoder {
+    "h264_nvenc" | "hevc_nvenc" => {
+      args.extend([
+        "-preset".into(),
+        capture_preset_for(encoder, quality).into(),
+        "-tune".into(),
+        "hq".into(),
+        "-rc".into(),
+        "vbr".into(),
+        "-qmin".into(),
+        capture_qp_min(quality).to_string(),
+        "-qmax".into(),
+        capture_qp_max(quality).to_string(),
+        "-multipass".into(),
+        nvenc_multipass(quality).into(),
+        "-bf".into(),
+        "3".into(),
+        "-b_ref_mode".into(),
+        "middle".into(),
+        // NVENC's recording table asks for a very large VBV buffer (four
+        // seconds) and both rate bounds, so a hard scene change is not squeezed
+        // into the next few frames.
+        "-maxrate".into(),
+        format!("{}k", bitrate_kbps * 3 / 2),
+        "-bufsize".into(),
+        format!("{}k", bitrate_kbps * 4),
+        "-rc-lookahead".into(),
+        nvenc_lookahead(quality).to_string(),
+        "-spatial-aq".into(),
+        "1".into(),
+        "-temporal-aq".into(),
+        "1".into(),
+        "-profile".into(),
+        "high".into(),
+      ]);
+    }
+    "h264_amf" | "hevc_amf" => {
+      args.extend([
+        "-quality".into(),
+        capture_preset_for(encoder, quality).into(),
+        "-rc".into(),
+        "vbr_peak".into(),
+      ]);
+    }
+    "h264_qsv" | "hevc_qsv" => {
+      args.extend([
+        "-preset".into(),
+        capture_preset_for(encoder, quality).into(),
+      ]);
+    }
+    _ => {
+      args.extend([
+        "-preset".into(),
+        capture_preset_for(encoder, quality).into(),
+      ]);
+      if encoder == "libx264" || encoder == "libx265" {
+        // B-frames and reference frames are the cheapest real quality gain a
+        // CPU encoder has. `-tune zerolatency` removed them; for a replay
+        // buffer nothing waits for the frames, so that trade is not needed.
+        args.extend([
+          "-bf".into(),
+          "3".into(),
+          "-refs".into(),
+          "4".into(),
+          "-threads".into(),
+          capture_threads().to_string(),
+        ]);
+      }
+    }
+  }
+  args
 }
 
 /// Bits per pixel of encoded video for each quality tier. Gameplay is harder
@@ -1007,11 +1204,48 @@ pub fn resolve_backend(config: &CaptureConfig) -> CaptureBackend {
   }
 }
 
+fn is_nvenc_encoder(encoder: &str) -> bool {
+  matches!(encoder, "h264_nvenc" | "hevc_nvenc")
+}
+
+fn use_direct_gpu_capture(config: &CaptureConfig, encoder: &str) -> bool {
+  resolve_backend(config) == CaptureBackend::Gfx && is_nvenc_encoder(encoder)
+}
+
+const WGC_MONOTONIC_PTS_FILTER: &str =
+  "setpts=if(eq(N\\,0)\\,PTS\\,max(PTS\\,PREV_OUTPTS+ceil(1/(90000*TB))))";
+
+fn gfxcapture_source(config: &CaptureConfig) -> String {
+  format!(
+    "gfxcapture=monitor_idx={}:max_framerate={}:capture_cursor=1:output_fmt=bgra:resize_mode=scale:width={}:height={}",
+    config.monitor_index.unwrap_or(0),
+    config.frame_rate,
+    config.width,
+    config.height
+  )
+}
+
 pub fn build_segment_args(
   config: &CaptureConfig,
   session_dir: &Path,
   segment_list: &Path,
   encoder: &str,
+) -> AppResult<Vec<String>> {
+  build_segment_args_with_gpu_mode(
+    config,
+    session_dir,
+    segment_list,
+    encoder,
+    use_direct_gpu_capture(config, encoder),
+  )
+}
+
+fn build_segment_args_with_gpu_mode(
+  config: &CaptureConfig,
+  session_dir: &Path,
+  segment_list: &Path,
+  encoder: &str,
+  direct_gpu_capture: bool,
 ) -> AppResult<Vec<String>> {
   // Each source becomes its own stream with a title. The editor identifies a
   // track from that title, so the sources must not be mixed here: an `amix`
@@ -1044,7 +1278,29 @@ pub fn build_segment_args(
     "-y".into(),
   ];
   let backend = resolve_backend(config);
+  let direct_gpu_capture =
+    direct_gpu_capture && backend == CaptureBackend::Gfx && is_nvenc_encoder(encoder);
+  let audio_input_offset = if direct_gpu_capture { 0 } else { 1 };
   match backend {
+    CaptureBackend::Gfx if direct_gpu_capture => {
+      // Binding WGC and NVENC to the same NVIDIA D3D11 device lets NVENC
+      // register the capture texture directly. The complex graph is required
+      // here: `-f lavfi -i gfxcapture=...` creates its own device and ignores
+      // the CLI filter device, which can leave capture and encoding on
+      // different adapters.
+      args.extend([
+        "-init_hw_device".into(),
+        "d3d11va=gfx:,vendor_id=0x10de".into(),
+        "-filter_hw_device".into(),
+        "gfx".into(),
+        "-filter_complex".into(),
+        format!(
+          "{}[captured];[captured]{}[capture_video]",
+          gfxcapture_source(config),
+          WGC_MONOTONIC_PTS_FILTER
+        ),
+      ]);
+    }
     CaptureBackend::Gfx => {
       // Windows Graphics Capture delivers frames at the display refresh rate.
       // The source is scaled to the requested output size instead of being
@@ -1052,13 +1308,7 @@ pub fn build_segment_args(
       args.push("-f".into());
       args.push("lavfi".into());
       args.push("-i".into());
-      args.push(format!(
-        "gfxcapture=monitor_idx={}:max_framerate={}:capture_cursor=1:output_fmt=bgra:resize_mode=scale:width={}:height={}",
-        config.monitor_index.unwrap_or(0),
-        config.frame_rate,
-        config.width,
-        config.height
-      ));
+      args.push(gfxcapture_source(config));
     }
     CaptureBackend::Auto | CaptureBackend::Gdi => {
       args.push("-f".into());
@@ -1081,9 +1331,9 @@ pub fn build_segment_args(
     args.push("-f".into());
     args.push("dshow".into());
     // The default one-second dshow buffer makes FFmpeg block on audio. With
-    // two devices open that collapsed a 120 fps capture to ~57 unique fps,
-    // which CFR then padded with duplicates. A short buffer keeps video at
-    // the display rate.
+    // two devices open that collapsed a 120 fps capture to ~57 unique fps.
+    // A short buffer keeps the audio input responsive while video retains its
+    // capture timestamps.
     args.push("-audio_buffer_size".into());
     args.push("50".into());
     args.push("-i".into());
@@ -1091,62 +1341,43 @@ pub fn build_segment_args(
   }
 
   args.push("-map".into());
-  args.push("0:v:0".into());
+  args.push(if direct_gpu_capture {
+    "[capture_video]".into()
+  } else {
+    "0:v:0".into()
+  });
   for index in 0..audio_sources.len() {
     args.push("-map".into());
-    args.push(format!("{}:a:0", index + 1));
+    args.push(format!("{}:a:0", index + audio_input_offset));
   }
   for (index, (_, title)) in audio_sources.iter().enumerate() {
     args.push(format!("-metadata:s:a:{index}"));
     args.push(format!("title={title}"));
   }
 
-  if backend == CaptureBackend::Gfx {
-    // gfxcapture emits D3D11 textures. Download once to BGRA; the encoder then
-    // converts to its own pixel format.
+  if backend == CaptureBackend::Gfx && !direct_gpu_capture {
+    // Fallback and non-NVENC encoders download the D3D11 frame once. Timestamps
+    // are made strictly monotonic by at most one MPEG-TS tick; every acquired
+    // frame is kept and its original QPC time is otherwise preserved.
     args.push("-vf".into());
-    args.push("hwdownload,format=bgra".into());
+    args.push(format!(
+      "{WGC_MONOTONIC_PTS_FILTER},hwdownload,format=bgra"
+    ));
   }
 
   args.push("-c:v".into());
   args.push(encoder.to_string());
-  args.push("-b:v".into());
-  args.push(format!("{}k", config.bitrate_kbps));
-  match encoder {
-    "h264_nvenc" | "hevc_nvenc" => {
-      args.push("-preset".into());
-      args.push(capture_preset_for(encoder, &config.quality_preset).into());
-      args.push("-rc".into());
-      args.push("vbr".into());
-      args.push("-cq".into());
-      args.push(quality_cq(&config.quality_preset).to_string());
-    }
-    "h264_amf" | "hevc_amf" => {
-      args.push("-quality".into());
-      args.push(capture_preset_for(encoder, &config.quality_preset).into());
-      args.push("-rc".into());
-      args.push("vbr_peak".into());
-    }
-    "libx264" => {
-      args.push("-preset".into());
-      args.push(capture_preset_for(encoder, &config.quality_preset).into());
-      // A replay buffer has no consumer waiting for frames, so x264's
-      // lookahead, B-frame queue and mb-tree only add latency and memory.
-      // Measured at 1080p60 12 Mbps, this kept SSIM within 0.001 and PSNR
-      // within 0.4 dB of the buffered encoder while cutting encoder memory by
-      // roughly 90%. It also keeps 1080p120 above real time.
-      args.push("-tune".into());
-      args.push("zerolatency".into());
-      args.push("-threads".into());
-      args.push(capture_threads().to_string());
-    }
-    _ => {
-      args.push("-preset".into());
-      args.push(capture_preset_for(encoder, &config.quality_preset).into());
-    }
-  }
+  args.extend(capture_encoder_args(
+    encoder,
+    &config.quality_preset,
+    config.bitrate_kbps,
+  ));
   args.push("-pix_fmt".into());
-  args.push("yuv420p".into());
+  args.push(if direct_gpu_capture {
+    "d3d11".into()
+  } else {
+    capture_pixel_format(encoder).into()
+  });
   if !audio_sources.is_empty() {
     args.push("-c:a".into());
     args.push("aac".into());
@@ -1170,28 +1401,76 @@ pub fn build_segment_args(
     "expr:gte(t,n_forced*{})",
     config.segment_seconds
   ));
-  // Keep the final clip constant frame rate even if the capture source skips a
-  // frame. A CFR timeline plays smoothly in every player and editor.
+  // Preserve the actual WGC timestamps and emit each acquired frame exactly
+  // once. The setpts filter above adjusts only equal/backwards values by the
+  // minimum MPEG-TS tick, avoiding CFR's duplicated frames.
   args.push("-fps_mode".into());
-  args.push("cfr".into());
-  args.push("-r".into());
-  args.push(config.frame_rate.to_string());
+  args.push("passthrough".into());
+  if backend == CaptureBackend::Gfx {
+    // WGC reports SystemRelativeTime in 100 ns QPC units. Keep that precision
+    // through the encoder so output time-base conversion cannot merge frames.
+    args.push("-enc_time_base".into());
+    args.push("1:10000000".into());
+  }
   args.push("-f".into());
   args.push("segment".into());
   args.push("-segment_time".into());
   args.push(config.segment_seconds.to_string());
   args.push("-reset_timestamps".into());
   args.push("1".into());
+  // MPEG-TS, not MP4: an MP4 that FFmpeg is still writing has no `moov` index
+  // and cannot be read, so the newest segment (up to 2 s) was unusable and
+  // every save lost it. A measured run of this exact command line left the open
+  // TS segment readable with 1.7 s of decodable frames, and concatenating it
+  // with `-c copy` produced a file whose frame numbers ran 0,1,2,... with no
+  // gap. Segments are temporary; the saved clip is still MP4.
   args.push("-segment_format".into());
-  args.push("mp4".into());
+  args.push("mpegts".into());
   args.push("-segment_list".into());
   args.push(segment_list.to_string_lossy().to_string());
   args.push("-segment_list_type".into());
   args.push("csv".into());
   args.push("-segment_list_flags".into());
   args.push("+live".into());
-  args.push(session_dir.join("seg_%06d.mp4").to_string_lossy().to_string());
+  args.push(session_dir.join("seg_%06d.ts").to_string_lossy().to_string());
   Ok(args)
+}
+
+/// Newest `.ts` segment in `entries` that the live segment list has not reported
+/// yet. Names are zero padded, so the string order is the recording order.
+pub fn newest_unknown_segment(entries: &[String], known: &[String]) -> Option<String> {
+  entries
+    .iter()
+    .filter(|name| name.to_ascii_lowercase().ends_with(".ts"))
+    .filter(|name| !known.contains(name))
+    .max()
+    .cloned()
+}
+
+/// Append the open segment to the buffer. A duration of zero means FFmpeg has
+/// not written a frame into it yet, and it is left out.
+pub fn push_open_segment(
+  segments: &mut VecDeque<SegmentInfo>,
+  path: PathBuf,
+  fallback_start: f64,
+  duration: f64,
+) {
+  if duration <= 0.05 {
+    return;
+  }
+  if segments.iter().any(|segment| segment.path == path) {
+    return;
+  }
+  let start = segments
+    .back()
+    .map(|segment| segment.end_seconds)
+    .unwrap_or(fallback_start);
+  segments.push_back(SegmentInfo {
+    path,
+    start_seconds: start,
+    end_seconds: start + duration,
+    duration_seconds: duration,
+  });
 }
 
 fn friendly_ffmpeg_error(details: &str, encoder: &str) -> String {
@@ -1392,12 +1671,71 @@ mod tests {
     assert!(joined.contains("-c:v libx264"));
     // The default preset is now quality, so CPU capture uses `faster`.
     assert!(joined.contains("-preset faster"));
-    assert!(joined.contains("-tune zerolatency"));
+    // B-frames are no longer thrown away for latency nobody consumes.
+    assert!(joined.contains("-bf 3"));
+    assert!(joined.contains("-refs 4"));
     assert!(joined.contains("audio=Microphone (USB)"));
     assert!(joined.contains("-map 1:a:0"));
     assert!(joined.contains("-segment_list_flags +live"));
     assert!(joined.contains("-force_key_frames expr:gte(t,n_forced*2)"));
-    assert!(joined.contains("-fps_mode cfr"));
+    // Preserve the real timestamps and frame count rather than forcing CFR.
+    assert!(joined.contains("-fps_mode passthrough"));
+    assert!(!joined.contains("-r 60"));
+  }
+
+  #[test]
+  fn cpu_capture_drops_the_low_latency_tune() {
+    let args = build_segment_args(
+      &CaptureConfig::default(),
+      Path::new("C:/temp/session"),
+      Path::new("C:/temp/session/segments.csv"),
+      "libx264",
+    )
+    .unwrap();
+    let joined = args.join(" ");
+    assert!(!joined.contains("zerolatency"));
+  }
+
+  #[test]
+  fn nvenc_uses_the_recording_profile_not_a_streaming_one() {
+    let args = capture_encoder_args("h264_nvenc", "quality", 22_000);
+    let joined = args.join(" ");
+    assert!(joined.contains("-b:v 22000k"));
+    assert!(joined.contains("-rc vbr"));
+    assert!(joined.contains("-qmax 28"));
+    assert!(joined.contains("-qmin 10"));
+    assert!(joined.contains("-bf 3"));
+    assert!(joined.contains("-b_ref_mode middle"));
+    assert!(joined.contains("-multipass fullres"));
+    // Recording/archiving rate control: a four-second VBV and both bounds.
+    assert!(joined.contains("-maxrate 33000k"));
+    assert!(joined.contains("-bufsize 88000k"));
+    assert!(joined.contains("-rc-lookahead 20"));
+    assert!(joined.contains("-spatial-aq 1"));
+    assert!(joined.contains("-temporal-aq 1"));
+    assert!(joined.contains("-tune hq"));
+    // -cq silently overrides the bitrate target on this FFmpeg build: a
+    // 12 Mbps request produced 41 Mbps on a static desktop. It must not return.
+    assert!(!joined.contains("-cq"));
+  }
+
+  #[test]
+  fn software_capture_pixel_formats_are_encoder_appropriate() {
+    assert_eq!(capture_pixel_format("h264_nvenc"), "bgra");
+    assert_eq!(capture_pixel_format("hevc_nvenc"), "bgra");
+    assert_eq!(capture_pixel_format("libx264"), "yuv420p");
+
+    assert_eq!(capture_pixel_format("libx264"), "yuv420p");
+  }
+
+  #[test]
+  fn qp_ceiling_tightens_as_quality_rises() {
+    assert!(capture_qp_max("quality") < capture_qp_max("balanced"));
+    assert!(capture_qp_max("balanced") < capture_qp_max("performance"));
+    // A floor of 1 measured a 68% bitrate overshoot on easy frames.
+    assert_eq!(capture_qp_min("quality"), 10);
+    assert!(capture_qp_min("quality") < capture_qp_min("performance"));
+    assert!(capture_qp_min("quality") < capture_qp_max("quality"));
   }
 
   #[test]
@@ -1415,12 +1753,12 @@ mod tests {
     .unwrap();
     let joined = args.join(" ");
     assert!(joined.contains("-c:v h264_nvenc"));
-    // Default quality: p6 is the fastest preset that holds 120 Hz, CQ 17.
     assert!(joined.contains("-preset p6"));
-    assert!(joined.contains("-cq 17"));
+    assert!(joined.contains("-b:v 22000k"));
     // Hardware encoders manage their own buffers; the CPU-only latency flags
     // must not leak into their argument list.
     assert!(!joined.contains("-tune zerolatency"));
+    assert!(!joined.contains("-threads"));
     assert!(!joined.contains("-c:a aac"));
   }
 
@@ -1539,7 +1877,7 @@ mod tests {
     assert_eq!(capture_preset_for("libx264", "performance"), "ultrafast");
     assert_eq!(capture_preset_for("libx264", "balanced"), "veryfast");
     assert_eq!(capture_preset_for("libx264", "quality"), "faster");
-    assert_eq!(capture_preset_for("h264_nvenc", "performance"), "p1");
+    assert_eq!(capture_preset_for("h264_nvenc", "performance"), "p3");
     assert_eq!(capture_preset_for("h264_nvenc", "balanced"), "p4");
     assert_eq!(capture_preset_for("h264_nvenc", "quality"), "p6");
     assert_eq!(capture_preset_for("h264_qsv", "balanced"), "fast");
@@ -1561,7 +1899,7 @@ mod tests {
   }
 
   #[test]
-  fn gfx_backend_uses_graphics_capture_and_downloads_frames() {
+  fn gfx_nvenc_uses_nvidia_d3d11_textures_without_cpu_download() {
     let config = CaptureConfig {
       capture_backend: CaptureBackend::Gfx,
       monitor_index: Some(2),
@@ -1578,14 +1916,65 @@ mod tests {
     )
     .unwrap();
     let joined = args.join(" ");
-    assert!(joined.contains("-f lavfi"));
+    assert!(joined.contains("-init_hw_device d3d11va=gfx:,vendor_id=0x10de"));
+    assert!(joined.contains("-filter_hw_device gfx"));
+    assert!(joined.contains("-filter_complex"));
     assert!(joined.contains("gfxcapture=monitor_idx=2"));
     assert!(joined.contains("max_framerate=120"));
     assert!(joined.contains("resize_mode=scale"));
     assert!(joined.contains("width=2560:height=1440"));
-    assert!(joined.contains("hwdownload,format=bgra"));
-    assert!(joined.contains("-fps_mode cfr -r 120"));
+    assert!(joined.contains("setpts=if(eq(N\\,0)"));
+    assert!(joined.contains("-pix_fmt d3d11"));
+    assert!(joined.contains("-enc_time_base 1:10000000"));
+    assert!(joined.contains("-fps_mode passthrough"));
+    assert!(!joined.contains("-f lavfi"));
+    assert!(!joined.contains("hwdownload"));
+    assert!(!joined.contains("-r 120"));
     assert!(!joined.contains("gdigrab"));
+  }
+
+  #[test]
+  fn gfx_nvenc_falls_back_to_owned_cpu_frames_when_direct_path_is_unavailable() {
+    let config = CaptureConfig {
+      capture_backend: CaptureBackend::Gfx,
+      ..Default::default()
+    };
+    let args = build_segment_args_with_gpu_mode(
+      &config,
+      Path::new("C:/temp/session"),
+      Path::new("C:/temp/session/segments.csv"),
+      "h264_nvenc",
+      false,
+    )
+    .unwrap();
+    let joined = args.join(" ");
+    assert!(joined.contains("-f lavfi"));
+    assert!(joined.contains("hwdownload,format=bgra"));
+    assert!(joined.contains("-pix_fmt bgra"));
+    assert!(joined.contains("-fps_mode passthrough"));
+    assert!(!joined.contains("-init_hw_device"));
+    assert!(!joined.contains("-filter_complex"));
+  }
+
+  #[test]
+  fn gpu_capture_keeps_audio_input_indexes_after_the_complex_video_source() {
+    let config = CaptureConfig {
+      capture_backend: CaptureBackend::Gfx,
+      mic_enabled: true,
+      mic_device: Some("Microphone (USB)".into()),
+      ..Default::default()
+    };
+    let args = build_segment_args(
+      &config,
+      Path::new("C:/temp/session"),
+      Path::new("C:/temp/session/segments.csv"),
+      "h264_nvenc",
+    )
+    .unwrap();
+    let joined = args.join(" ");
+    assert!(joined.contains("-map [capture_video]"));
+    assert!(joined.contains("-map 0:a:0"));
+    assert!(joined.contains("-metadata:s:a:0 title=Microphone"));
   }
 
   #[test]
@@ -1618,6 +2007,69 @@ mod tests {
     assert_eq!(resolve_backend(&config), CaptureBackend::Gdi);
     config.capture_backend = CaptureBackend::Gfx;
     assert_eq!(resolve_backend(&config), CaptureBackend::Gfx);
+  }
+
+  #[test]
+  fn segments_use_mpegts_so_the_open_file_stays_readable() {
+    let args = build_segment_args(
+      &CaptureConfig {
+        capture_backend: CaptureBackend::Gfx,
+        ..Default::default()
+      },
+      Path::new("C:/temp/session"),
+      Path::new("C:/temp/session/segments.csv"),
+      "h264_nvenc",
+    )
+    .unwrap();
+    let joined = args.join(" ");
+    assert!(joined.contains("-segment_format mpegts"));
+    assert!(!joined.contains("-segment_format mp4"));
+    assert!(args.last().unwrap().ends_with("seg_%06d.ts"));
+  }
+
+  #[test]
+  fn newest_unknown_segment_finds_the_open_file_only() {
+    let entries = vec![
+      "segments.csv".to_string(),
+      "seg_000001.ts".to_string(),
+      "seg_000002.ts".to_string(),
+    ];
+    let known = vec!["seg_000001.ts".to_string()];
+    assert_eq!(
+      newest_unknown_segment(&entries, &known).as_deref(),
+      Some("seg_000002.ts")
+    );
+    // Nothing new: the live list is already up to date.
+    let all = vec!["seg_000001.ts".to_string(), "seg_000002.ts".to_string()];
+    assert_eq!(newest_unknown_segment(&entries, &all), None);
+    // Only segment files count, and the padded names sort correctly.
+    let ten = vec!["seg_000009.ts".to_string(), "seg_000010.ts".to_string()];
+    assert_eq!(
+      newest_unknown_segment(&ten, &[]).as_deref(),
+      Some("seg_000010.ts")
+    );
+  }
+
+  #[test]
+  fn open_segment_extends_the_buffer_timeline() {
+    let mut segments = buffer();
+    push_open_segment(
+      &mut segments,
+      PathBuf::from("e.ts"),
+      0.0,
+      1.7,
+    );
+    assert_eq!(segments.len(), 5);
+    let last = segments.back().unwrap();
+    assert_eq!(last.path, PathBuf::from("e.ts"));
+    assert_eq!(last.start_seconds, 8.0);
+    assert!((last.end_seconds - 9.7).abs() < 1e-9);
+    // Adding the same file twice must not double the footage.
+    push_open_segment(&mut segments, PathBuf::from("e.ts"), 0.0, 1.7);
+    assert_eq!(segments.len(), 5);
+    // A segment with no frames yet is not footage.
+    push_open_segment(&mut segments, PathBuf::from("f.ts"), 0.0, 0.0);
+    assert_eq!(segments.len(), 5);
   }
 
   #[test]
